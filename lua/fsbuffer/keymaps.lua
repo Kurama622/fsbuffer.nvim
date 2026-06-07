@@ -176,7 +176,7 @@ function keymaps:setup()
         end
 
         if self.lines[idx] == nil then
-          return
+          return vim.cmd("startinsert!")
         end
         if self.lines[idx].type == "directory" then
           self:update_buffer_render(self.cwd .. "/" .. self.lines[idx].name)
