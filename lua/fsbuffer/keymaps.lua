@@ -175,6 +175,9 @@ function keymaps:setup()
           idx = self.lines_idx_map[row - 1]
         end
 
+        if self.lines[idx] == nil then
+          return
+        end
         if self.lines[idx].type == "directory" then
           self:update_buffer_render(self.cwd .. "/" .. self.lines[idx].name)
         elseif self.lines[idx].type == "file" then
