@@ -48,12 +48,14 @@ function fsb:set_indent_extmark(row)
 end
 
 function fsb:set_window_max_width()
+  local max_path_width = vim.api.nvim_strwidth(
+    (self.cwd:gsub(vim.env.HOME, "~"))
+  ) + 1
+  local tail_space = 4
   self.cfg.width = math.min(
     self.cfg.max_window_width,
     math.max(
-      vim.api.nvim_strwidth(self.cwd)
-        - vim.api.nvim_strwidth(vim.env.HOME)
-        + 2,
+      max_path_width + tail_space,
       self.max_name_width + self.max_user_width + self.max_date_width + 33
     )
   )
