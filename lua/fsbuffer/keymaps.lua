@@ -44,6 +44,72 @@ local function IsComplexKey(str)
   end
 end
 
+local function mark_cut_range(self, start_row, end_row)
+  if not self.cwd or not self.lines then
+    return
+  end
+  start_row = math.max(start_row, 2)
+  end_row = math.min(end_row, #self.lines + 1)
+  if start_row > end_row then
+    return
+  end
+  self.action = "cut"
+  for i = start_row, end_row, 1 do
+    local line = self.lines[i - 1]
+    if line then
+      table.insert(self.cut_list, {
+        path = self.cwd,
+        name = line.name,
+        ["type"] = line.type,
+        idx = i - 1,
+      })
+      line.dired = true
+    end
+  end
+  self.last_cursor_row = start_row
+end
+
+local function operator_range()
+  local start_mark = vim.api.nvim_buf_get_mark(0, "[")
+  local end_mark = vim.api.nvim_buf_get_mark(0, "]")
+  return start_mark[1], end_mark[1]
+end
+
+_G.fsbuffer_cut_operator = function()
+  local start_row, end_row = operator_range()
+  mark_cut_range(keymaps, start_row, end_row)
+  if keymaps.buf then
+    vim.schedule(function()
+      if keymaps.buf then
+        keymaps:update_buffer_render()
+      end
+    end)
+  end
+end
+
+_G.fsbuffer_yank_operator = function()
+  local start_row, end_row = operator_range()
+  if not keymaps.cwd or not keymaps.lines then
+    return
+  end
+  start_row = math.max(start_row, 2)
+  end_row = math.min(end_row, #keymaps.lines + 1)
+  if start_row > end_row then
+    return
+  end
+  keymaps.action = "yank"
+  for i = start_row, end_row, 1 do
+    local line = keymaps.lines[i - 1]
+    if line then
+      table.insert(keymaps.yank_list, {
+        path = keymaps.cwd,
+        name = line.name,
+        ["type"] = line.type,
+      })
+    end
+  end
+end
+
 function keymaps:setup()
   local sort_mode = { "n" }
   if IsComplexKey(self.cfg.keymap.sort) then
@@ -121,7 +187,12 @@ function keymaps:setup()
     -- enter parent dir
     {
       action = function()
-        self:update_buffer_render(vim.fs.dirname(self.cwd) .. "/")
+        local cwd = self.cwd == "" and "/" or self.cwd
+        local parent = vim.fs.dirname(cwd)
+        if not parent or parent == "." or parent == "" then
+          parent = "/"
+        end
+        self:update_buffer_render(parent == "/" and "/" or (parent .. "/"))
         -- 路径变化则清空搜索状态
         self.lines_idx_map = nil
       end,
@@ -171,20 +242,28 @@ function keymaps:setup()
       action = function()
         local row = vim.api.nvim_win_get_cursor(0)[1]
         local idx = row - 1
-        if self.lines_idx_map then
-          idx = self.lines_idx_map[row - 1]
-        end
-
         if self.lines[idx] == nil then
           return vim.cmd("startinsert!")
         end
-        if self.lines[idx].type == "directory" then
-          self:update_buffer_render(self.cwd .. "/" .. self.lines[idx].name)
-        elseif self.lines[idx].type == "file" then
+        local entry = self.lines[idx]
+        local full_path = self.cwd .. "/" .. entry.name
+        if entry.type == "directory" then
+          self:update_buffer_render(full_path)
+        elseif entry.type == "file" then
           self:close()
-          vim.cmd.edit(self.cwd .. "/" .. self.lines[idx].name)
+          vim.cmd.edit(vim.fn.fnameescape(full_path))
           self.cwd = nil
           self.lines = {}
+        elseif entry.type == "link" then
+          local stat = vim.uv.fs_stat(full_path)
+          if stat and stat.type == "directory" then
+            self:update_buffer_render(full_path .. "/")
+          elseif stat and stat.type == "file" then
+            self:close()
+            vim.cmd.edit(vim.fn.fnameescape(full_path))
+            self.cwd = nil
+            self.lines = {}
+          end
         end
         self.lines_idx_map = nil
       end,
@@ -196,6 +275,10 @@ function keymaps:setup()
     {
       action = function()
         if self.mode == "c" then
+          if #self.lines == 0 then
+            return
+          end
+          vim.api.nvim_win_set_cursor(0, { 2, 0 })
           return_normal()
           local cr = vim.api.nvim_replace_termcodes("<cr>", true, false, true)
           vim.api.nvim_feedkeys(cr, "m", true)
@@ -223,6 +306,11 @@ function keymaps:setup()
       action = function()
         self.mode = "c"
         self.action = "normal"
+        self.search_base_lines = nil
+        self.lines_idx_map = nil
+        if self.cwd then
+          self:update_buffer_render(self.cwd == "" and "/" or self.cwd)
+        end
         vim.api.nvim_buf_attach(self.buf, false, {
           on_lines = function(_, _, _, firstline, _, _)
             if self.mode == "c" then
@@ -279,25 +367,13 @@ function keymaps:setup()
       opts = { noremap = true, buffer = true },
     },
 
-    -- cut
+    -- cut (visual)
     {
       action = function()
         local mode = vim.api.nvim_get_mode().mode
-        if mode == "no" or mode == "V" then
-          self.action = "cut"
-
+        if mode == "V" then
           local start_row, end_row = actions:range()
-          for i = start_row, end_row, 1 do
-            table.insert(self.cut_list, {
-              path = self.cwd,
-              name = self.lines[i - 1].name,
-              ["type"] = self.lines[i - 1].type,
-              idx = i - 1,
-            })
-            self.lines[i - 1].dired = true
-          end
-
-          self.last_cursor_row = start_row
+          mark_cut_range(self, start_row, end_row)
           vim.schedule(function()
             return_normal()
             self:update_buffer_render()
@@ -321,26 +397,70 @@ function keymaps:setup()
           end)
         end
       end,
-      mode = { "x", "o" },
+      mode = "x",
       key = "d",
       opts = { noremap = true, buffer = true },
     },
 
-    -- yank
+    -- cut (normal operator)
+    {
+      action = function()
+        vim.go.operatorfunc = "v:lua.fsbuffer_cut_operator"
+        return "g@"
+      end,
+      mode = "n",
+      key = "d",
+      opts = { noremap = true, buffer = true, expr = true },
+    },
+
+    -- operator-pending d = current line
+    {
+      action = function()
+        return "_"
+      end,
+      mode = "o",
+      key = "d",
+      opts = { noremap = true, buffer = true, expr = true },
+    },
+
+    -- yank (visual)
     {
       action = function()
         self.action = "yank"
         local start_row, end_row = actions:range()
         for i = start_row, end_row, 1 do
-          table.insert(self.yank_list, {
-            path = self.cwd,
-            name = self.lines[i - 1].name,
-            ["type"] = self.lines[i - 1].type,
-          })
+          if self.lines[i - 1] then
+            table.insert(self.yank_list, {
+              path = self.cwd,
+              name = self.lines[i - 1].name,
+              ["type"] = self.lines[i - 1].type,
+            })
+          end
         end
         return "y"
       end,
-      mode = { "x", "n" },
+      mode = "x",
+      key = "y",
+      opts = { noremap = true, buffer = true, expr = true },
+    },
+
+    -- yank (normal operator)
+    {
+      action = function()
+        vim.go.operatorfunc = "v:lua.fsbuffer_yank_operator"
+        return "g@"
+      end,
+      mode = "n",
+      key = "y",
+      opts = { noremap = true, buffer = true, expr = true },
+    },
+
+    -- operator-pending y = current line
+    {
+      action = function()
+        return "_"
+      end,
+      mode = "o",
       key = "y",
       opts = { noremap = true, buffer = true, expr = true },
     },
@@ -368,25 +488,28 @@ function keymaps:setup()
         self.last_cursor_row = vim.api.nvim_win_get_cursor(0)[1]
         vim.api.nvim_buf_attach(0, false, {
           on_lines = function(_, _, _, firstline, lastline, new_lastline)
-            for i = firstline, new_lastline - 1 do
-              local new_text = (
-                vim.api
-                  .nvim_buf_get_lines(0, i, i + 1, true)[1]
-                  :gsub("%s+$", "")
-              )
-              if new_text ~= self.lines[i].name then
-                table.insert(self.cut_list, {
-                  path = self.cwd,
-                  name = self.lines[i].name,
-                  ["type"] = self.lines[i].type,
-                })
-                actions:rename(
-                  self.cut_list,
-                  i,
-                  self.cwd,
-                  self.lines[i].name,
-                  new_text
+            for i = math.max(firstline, 1), new_lastline - 1 do
+              local line = self.lines[i]
+              if line then
+                local new_text = (
+                  vim.api
+                    .nvim_buf_get_lines(0, i, i + 1, true)[1]
+                    :gsub("%s+$", "")
                 )
+                if new_text ~= line.name then
+                  table.insert(self.cut_list, {
+                    path = self.cwd,
+                    name = line.name,
+                    ["type"] = line.type,
+                  })
+                  actions:rename(
+                    self.cut_list,
+                    i,
+                    self.cwd,
+                    line.name,
+                    new_text
+                  )
+                end
               end
             end
             vim.cmd("nohl")

@@ -44,7 +44,7 @@ format.size = function(size)
   }
 
   for _, unit in ipairs(units) do
-    if size > unit.limit then
+    if size >= unit.limit then
       local converted = unit.limit > 0 and size / unit.limit or size
       return string.format("%.2f%s", converted, unit.unit)
     end

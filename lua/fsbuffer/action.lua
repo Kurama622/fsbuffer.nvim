@@ -3,13 +3,70 @@ local actions = {}
 local format = require("fsbuffer.format")
 local log = require("fsbuffer.log")
 
-local function tbl_remove_elements(t, indices)
-  table.sort(indices, function(a, b)
-    return a > b
-  end)
+local function path_exists(path)
+  return vim.uv.fs_lstat(path) ~= nil
+end
 
-  for _, i in ipairs(indices) do
-    table.remove(t, i)
+local function remove_path(path, item_type)
+  if item_type == "directory" then
+    local handle = vim.uv.fs_scandir(path)
+    if not handle then
+      return false, "cannot read directory: " .. path
+    end
+    while true do
+      local name = vim.uv.fs_scandir_next(handle)
+      if not name then
+        break
+      end
+      local p = path .. "/" .. name
+      local stat = vim.uv.fs_lstat(p)
+      local ok, err
+      if stat and stat.type == "directory" then
+        ok, err = remove_path(p, "directory")
+      else
+        ok, err = vim.uv.fs_unlink(p)
+      end
+      if not ok then
+        return false, err or ("failed to delete: " .. p)
+      end
+    end
+    local ok, err = vim.uv.fs_rmdir(path)
+    if not ok then
+      return false, err or ("failed to remove directory: " .. path)
+    end
+    return true
+  end
+  local ok, err = vim.uv.fs_unlink(path)
+  if not ok then
+    return false, err or ("failed to delete: " .. path)
+  end
+  return true
+end
+
+local function copy_link(src, dest)
+  local target, err = vim.uv.fs_readlink(src)
+  if not target then
+    log.warn("Failed to read symlink " .. src .. ": " .. tostring(err))
+    return false
+  end
+  local ok, err2 = vim.uv.fs_symlink(target, dest)
+  if not ok then
+    log.warn("Failed to copy symlink " .. src .. ": " .. tostring(err2))
+    return false
+  end
+  return true
+end
+
+local function finish_rename(t, self, render_cursor)
+  table.remove(t, 1)
+  if vim.tbl_isempty(t) and self.buf then
+    self:update_buffer_render()
+    if render_cursor and self.win and vim.api.nvim_win_is_valid(self.win) then
+      vim.api.nvim_win_set_cursor(
+        self.win,
+        { vim.api.nvim_buf_line_count(self.buf), 0 }
+      )
+    end
   end
 end
 
@@ -44,23 +101,35 @@ function actions:visual_range()
 end
 
 function actions:update_path_detail(idx, cwd, name)
-  local stat = vim.uv.fs_stat(cwd .. "/" .. name)
+  local stat = vim.uv.fs_lstat(cwd .. "/" .. name)
   if stat then
     self.max_name_width = math.max(self.max_name_width, #name)
     local username = format.username(stat.uid) or "nil"
     self.max_user_width = math.max(self.max_user_width, #username)
     local date = format.friendly_time(stat.mtime.sec) or "nil"
     self.max_date_width = math.max(self.max_date_width, #date)
-    self.lines[idx].username = username
-    self.lines[idx].date = date
+    if self.lines[idx] then
+      self.lines[idx].username = username
+      self.lines[idx].date = date
+      self.lines[idx].mode = format.permissions(stat.mode)
+      self.lines[idx].size = format.size(stat.size)
+      self.lines[idx].type = stat.type
+      self.lines[idx].mtime = stat.mtime.sec
+    end
     self.last_cursor_row = idx + 1
   end
 end
 
 function actions:append_path_detail(cwd, name)
-  local stat = vim.uv.fs_stat(cwd .. "/" .. name)
+  local stat = vim.uv.fs_lstat(cwd .. "/" .. name)
   if stat then
     local t = stat.type
+    local display_name = t == "directory" and (name .. "/") or name
+    for _, line in ipairs(self.lines) do
+      if line.name == display_name then
+        return
+      end
+    end
     self.max_name_width = math.max(self.max_name_width, #name)
     local username = format.username(stat.uid) or "nil"
     self.max_user_width = math.max(self.max_user_width, #username)
@@ -68,7 +137,7 @@ function actions:append_path_detail(cwd, name)
     self.max_date_width = math.max(self.max_date_width, #date)
 
     table.insert(self.lines, {
-      ["name"] = t == "directory" and name .. "/" or name,
+      ["name"] = display_name,
       ["type"] = t,
       ["mode"] = format.permissions(stat.mode),
       ["size"] = format.size(stat.size),
@@ -81,10 +150,27 @@ function actions:append_path_detail(cwd, name)
 end
 
 function actions:create_dir(base_dir, path)
-  vim.uv.fs_mkdir(base_dir .. "/" .. path, 493)
+  local full = base_dir .. "/" .. path
+  local ok, err = vim.uv.fs_mkdir(full, 493)
+  if not ok and err and not tostring(err):find("EEXIST", 1, true) then
+    log.warn("Failed to create directory " .. full .. ": " .. tostring(err))
+  end
+  return ok ~= nil
 end
+
 function actions:create_file(base_dir, path)
-  vim.uv.fs_open(base_dir .. "/" .. path, "w", 438)
+  local full = base_dir .. "/" .. path
+  local fd, err = vim.uv.fs_open(full, "wx", 438)
+  if not fd then
+    if err and tostring(err):find("EEXIST", 1, true) then
+      log.warn("File already exists: " .. full)
+    else
+      log.warn("Failed to create file " .. full .. ": " .. tostring(err))
+    end
+    return false
+  end
+  vim.uv.fs_close(fd)
+  return true
 end
 
 function actions:create_dir_recursive(path)
@@ -133,42 +219,41 @@ function actions:create_and_render()
 end
 
 function actions:rename(t, idx, raw_dir, text, new_text)
-  local _type = "file"
-  if new_text:sub(-1) == "/" then
-    _type = "directory"
-    new_text = new_text:sub(1, -2)
-  end
-  vim.uv.fs_rename(
-    raw_dir .. "/" .. text,
-    self.cwd .. "/" .. new_text,
-    function(err)
-      if err then
-        log.error(err)
-      end
-      if raw_dir == self.cwd then
-        self.lines[idx].name = _type == "directory" and new_text .. "/"
-          or new_text
-        self.lines[idx].dired = false
+  local is_directory = new_text:sub(-1) == "/"
+  local clean_new = is_directory and new_text:sub(1, -2) or new_text
+  local src = (raw_dir .. "/" .. text):gsub("/+$", "")
+  local dest = (self.cwd .. "/" .. clean_new):gsub("/+$", "")
 
-        -- only update the current directory/file
-        self:update_path_detail(idx, self.cwd, new_text)
+  if src ~= dest and path_exists(dest) then
+    vim.schedule(function()
+      log.error("Target already exists: " .. dest)
+      finish_rename(t, self, false)
+    end)
+    return
+  end
+
+  vim.uv.fs_rename(src, dest, function(err)
+    vim.schedule(function()
+      local render_cursor = false
+      if err then
+        log.error(tostring(err))
+      elseif raw_dir == self.cwd then
+        if self.lines[idx] then
+          local stat = vim.uv.fs_lstat(dest)
+          local new_type = stat and stat.type or self.lines[idx].type
+          self.lines[idx].type = new_type
+          self.lines[idx].name = new_type == "directory" and (clean_new .. "/")
+            or clean_new
+          self.lines[idx].dired = false
+          self:update_path_detail(idx, self.cwd, clean_new)
+        end
       else
-        self:append_path_detail(self.cwd, new_text)
+        self:append_path_detail(self.cwd, clean_new)
+        render_cursor = true
       end
-      table.remove(t, 1)
-      if vim.tbl_isempty(t) then
-        vim.schedule(function()
-          self:update_buffer_render()
-          if raw_dir ~= self.cwd then
-            vim.api.nvim_win_set_cursor(
-              self.win,
-              { vim.api.nvim_buf_line_count(self.buf), 0 }
-            )
-          end
-        end)
-      end
-    end
-  )
+      finish_rename(t, self, render_cursor)
+    end)
+  end)
 end
 
 function actions:rename_all(t)
@@ -178,84 +263,99 @@ function actions:rename_all(t)
 end
 
 function actions:remove_all(t)
-  local indices = vim.tbl_map(function(item)
-    return item.idx
-  end, t)
+  if vim.tbl_isempty(t) then
+    return
+  end
+  local items = {}
   for _, item in ipairs(t) do
-    if item.type == "directory" then
-      local function remove_dir(dir)
-        local handle = vim.uv.fs_scandir(dir)
-        if not handle then
-          return
+    items[#items + 1] = item
+  end
+
+  local removed_indices = {}
+  local failed = {}
+  for _, item in ipairs(items) do
+    local path = (item.path .. "/" .. item.name):gsub("/+$", "")
+    local item_type = item.type == "directory" and "directory" or "file"
+    local ok, err = remove_path(path, item_type)
+    if ok then
+      if item.path == self.cwd then
+        local idx = item.idx
+        if not (idx and self.lines[idx] and self.lines[idx].name == item.name) then
+          idx = nil
+          for j, line in ipairs(self.lines) do
+            if line.name == item.name then
+              idx = j
+              break
+            end
+          end
         end
-
-        while true do
-          local name, type = vim.uv.fs_scandir_next(handle)
-          if not name then
-            vim.uv.fs_rmdir(dir, function(err)
-              if err then
-                log.error(err)
-              end
-
-              if dir == item.path .. "/" .. item.name then
-                table.remove(t, 1)
-                if vim.tbl_isempty(t) then
-                  tbl_remove_elements(self.lines, indices)
-                  vim.schedule(function()
-                    self:update_buffer_render()
-                  end)
-                end
-              end
-            end)
-            return
-          end
-
-          local p = dir .. "/" .. name
-
-          if type == "directory" then
-            remove_dir(p)
-          else
-            vim.uv.fs_unlink(p)
-          end
+        if idx then
+          removed_indices[#removed_indices + 1] = idx
         end
       end
-      remove_dir(item.path .. "/" .. item.name)
-    elseif item.type == "file" then
-      vim.uv.fs_unlink(item.path .. "/" .. item.name, function(err)
-        if err then
-          log.error(err)
-        end
-        table.remove(t, 1)
-        if vim.tbl_isempty(t) then
-          tbl_remove_elements(self.lines, indices)
-          vim.schedule(function()
-            self:update_buffer_render()
-          end)
-        end
-      end)
+    else
+      log.error("Failed to delete " .. path .. ": " .. tostring(err))
+      failed[#failed + 1] = item
     end
+  end
+
+  for i = #t, 1, -1 do
+    t[i] = nil
+  end
+  for _, item in ipairs(failed) do
+    t[#t + 1] = item
+  end
+
+  if #removed_indices > 0 then
+    table.sort(removed_indices, function(a, b)
+      return a > b
+    end)
+    local last
+    for _, idx in ipairs(removed_indices) do
+      if idx ~= last and self.lines[idx] then
+        table.remove(self.lines, idx)
+      end
+      last = idx
+    end
+  end
+
+  if self.buf then
+    self:update_buffer_render()
   end
 end
 
 function actions:paste_all(t)
+  if vim.tbl_isempty(t) then
+    return
+  end
   for _, item in ipairs(t) do
-    local basename = item.type == "directory" and item.name:sub(1, -2)
-      or item.name
-    local src = item.path .. "/" .. basename
-    local desc = self.cwd .. "/" .. basename
-    if src == desc then
-      desc = self.cwd .. "/_" .. basename
+    local is_dir = item.type == "directory"
+    local basename = is_dir and item.name:sub(1, -2) or item.name
+    local src = (item.path .. "/" .. basename):gsub("/+$", "")
+    if src == (self.cwd .. "/" .. basename) then
       basename = "_" .. basename
     end
-    if item.type == "directory" then
+    if path_exists(self.cwd .. "/" .. basename) then
+      local i = 1
+      local stem = basename
+      while path_exists(self.cwd .. "/" .. stem .. "_" .. i) do
+        i = i + 1
+      end
+      basename = stem .. "_" .. i
+    end
+    local desc = self.cwd .. "/" .. basename
+    if is_dir then
       local function copy_dir(source, dest)
-        local stat = vim.uv.fs_stat(source)
+        local stat = vim.uv.fs_lstat(source)
         if not stat then
           log.warn("The dir does not exist: " .. source)
           return
         end
-
-        vim.uv.fs_mkdir(dest, stat.mode)
+        local ok, err = vim.uv.fs_mkdir(dest, stat.mode % 512)
+        if not ok then
+          log.warn("Failed to create directory " .. dest .. ": " .. tostring(err))
+          return
+        end
 
         local handle = vim.uv.fs_scandir(source)
         if not handle then
@@ -263,34 +363,50 @@ function actions:paste_all(t)
         end
 
         while true do
-          local name, type = vim.uv.fs_scandir_next(handle)
+          local name = vim.uv.fs_scandir_next(handle)
           if not name then
             break
           end
 
           local src_path = source .. "/" .. name
           local dest_path = dest .. "/" .. name
-
-          if type == "directory" then
-            copy_dir(src_path, dest_path)
-          else
-            vim.uv.fs_copyfile(src_path, dest_path)
+          local entry_stat = vim.uv.fs_lstat(src_path)
+          if entry_stat then
+            if entry_stat.type == "directory" then
+              copy_dir(src_path, dest_path)
+            elseif entry_stat.type == "link" then
+              copy_link(src_path, dest_path)
+            else
+              local copied, copy_err = vim.uv.fs_copyfile(src_path, dest_path)
+              if not copied then
+                log.warn(
+                  "Failed to copy " .. src_path .. ": " .. tostring(copy_err)
+                )
+              end
+            end
           end
         end
       end
       copy_dir(src, desc)
+    elseif item.type == "link" then
+      copy_link(src, desc)
     elseif item.type == "file" then
-      vim.uv.fs_copyfile(src, desc)
+      local ok, err = vim.uv.fs_copyfile(src, desc)
+      if not ok then
+        log.warn("Failed to copy " .. src .. ": " .. tostring(err))
+      end
     end
     self:append_path_detail(self.cwd, basename)
   end
 
   self.yank_list = {}
   self:update_buffer_render()
-  vim.api.nvim_win_set_cursor(
-    self.win,
-    { vim.api.nvim_buf_line_count(self.buf), 0 }
-  )
+  if self.win and vim.api.nvim_win_is_valid(self.win) then
+    vim.api.nvim_win_set_cursor(
+      self.win,
+      { vim.api.nvim_buf_line_count(self.buf), 0 }
+    )
+  end
 end
 
 return actions

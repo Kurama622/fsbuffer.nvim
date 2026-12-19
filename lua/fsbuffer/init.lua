@@ -9,6 +9,8 @@ local fsb = {
   last_cursor_row = 1,
   search_job = nil,
   search_id = 0,
+  search_base_lines = nil,
+  user_window_cfg = nil,
   cut_list = {},
   yank_list = {},
   mode = "n",
@@ -24,6 +26,7 @@ local fsb = {
 
 local actions, keymaps =
   require("fsbuffer.action"), require("fsbuffer.keymaps")
+local log = require("fsbuffer.log")
 
 for _, t in ipairs({ actions, keymaps }) do
   setmetatable(t, {
@@ -72,8 +75,7 @@ function fsb:make_search_cmd(search_words, path)
       tostring(self.cfg.search.max_depth),
       "--color",
       "never",
-      search_words,
-      path,
+      "--fixed-strings",
     }
     if not vim.tbl_isempty(self.cfg.search.ignore) then
       for _, ignore in ipairs(self.cfg.search.ignore) do
@@ -81,18 +83,22 @@ function fsb:make_search_cmd(search_words, path)
         table.insert(search_cmd, ignore)
       end
     end
+    table.insert(search_cmd, "--")
+    table.insert(search_cmd, search_words)
+    table.insert(search_cmd, path)
     return search_cmd
   elseif self.cfg.search.cmd == "fzf-fd" then
-    local cmd_string = ("fd -a -i -H --max-depth %s --color never . %s"):format(
-      self.cfg.search.max_depth,
-      vim.fn.shellescape(path)
+    local cmd_string = ("fd -a -i -H --max-depth %s --color never"):format(
+      self.cfg.search.max_depth
     )
     if not vim.tbl_isempty(self.cfg.search.ignore) then
       for _, ignore in ipairs(self.cfg.search.ignore) do
-        cmd_string = cmd_string .. " --exclude " .. ignore
+        cmd_string = cmd_string .. " --exclude " .. vim.fn.shellescape(ignore)
       end
     end
     cmd_string = cmd_string
+      .. " . "
+      .. vim.fn.shellescape(path)
       .. " | fzf -f "
       .. vim.fn.shellescape(search_words)
     return { "sh", "-c", cmd_string }
@@ -102,29 +108,60 @@ end
 function fsb:search_with_cmd(search_words, path)
   local id = self.search_id
   self.lines = {}
+  local pending = ""
+  local prefix = self.cwd .. "/"
+
+  local function parse_line(line)
+    line = line:gsub("\r$", "")
+    if #line == 0 then
+      return nil
+    end
+    local name = line
+    if vim.startswith(line, prefix) then
+      name = line:sub(#prefix + 1)
+    end
+    if #name == 0 then
+      return nil
+    end
+    local t = line:sub(-1) == "/" and "directory" or "file"
+    return { name = name, ["type"] = t }
+  end
+
+  local function merge_entries(entries)
+    if #entries > 0 then
+      vim.schedule(function()
+        self:merge_and_sort_search_res(search_words, entries, id)
+      end)
+    end
+  end
+
+  local function process_complete(text)
+    local entries = {}
+    for line in text:gmatch("[^\n]+") do
+      local entry = parse_line(line)
+      if entry then
+        entries[#entries + 1] = entry
+      end
+    end
+    merge_entries(entries)
+  end
+
   return vim.system(self:make_search_cmd(search_words, path), {
     text = true,
     stdout = function(_, data)
-      if self.search_id ~= id then
+      if self.search_id ~= id or not data or data == "" then
         return
       end
-      if data then
-        local lines = {}
-        for _, line in ipairs(vim.split(data, "\n")) do
-          if #line > 0 then
-            local t = line:sub(-1) == "/" and "directory" or "file"
-            table.insert(
-              lines,
-              { name = line:sub(#self.cwd + 2), ["type"] = t }
-            )
-          end
+      local full = pending .. data
+      local last_nl = full:find("\n[^\n]*$")
+      if last_nl then
+        local complete = full:sub(1, last_nl - 1)
+        pending = full:sub(last_nl + 1)
+        if #complete > 0 then
+          process_complete(complete)
         end
-
-        if not vim.tbl_isempty(lines) then
-          vim.schedule(function()
-            self:merge_and_sort_search_res(search_words, lines, id)
-          end)
-        end
+      else
+        pending = full
       end
     end,
   }, function()
@@ -133,34 +170,43 @@ function fsb:search_with_cmd(search_words, path)
     end
     self.search_job = nil
     vim.schedule(function()
+      if self.search_id ~= id then
+        return
+      end
+      if #pending > 0 then
+        local entry = parse_line(pending)
+        pending = ""
+        if entry then
+          merge_entries({ entry })
+        end
+      end
       self:update_search_render()
     end)
   end)
 end
 
 function fsb:search_builtin(search_words)
-  local total_valid_idx, total_idx = 1, 1
-  self.lines_idx_map = {}
-
-  self:update_buffer_render(
-    nil,
-    vim.tbl_filter(function(item)
-      if string.find(item.name, search_words) then
-        self.lines_idx_map[total_valid_idx] = total_idx
-        total_valid_idx = total_valid_idx + 1
-        total_idx = total_idx + 1
-        return true
-      end
-
-      total_idx = total_idx + 1
-      return false
-    end, self.lines),
-    true
-  )
+  if self.search_base_lines == nil then
+    self.search_base_lines = self.lines
+  end
+  local query = search_words:lower()
+  local filtered = vim.tbl_filter(function(item)
+    return string.find(item.name:lower(), query, 1, true) ~= nil
+  end, self.search_base_lines)
+  self.lines = filtered
+  self.lines_idx_map = nil
+  self:update_buffer_render(nil, self.lines, true)
 end
 
 function fsb.setup(opts)
+  opts = opts or {}
   fsb.cfg = vim.tbl_deep_extend("force", require("fsbuffer.config"), opts)
+  fsb.user_window_cfg = {
+    height = opts.height,
+    width = opts.width,
+    row = opts.row,
+    col = opts.col,
+  }
 end
 
 function fsb:init_window_config()
@@ -197,22 +243,40 @@ function fsb:update_window()
 end
 
 function fsb:close()
-  vim.api.nvim_win_close(self.win, true)
+  local win = self.win
+  self.win, self.buf = nil, nil
+  self.exist = false
+  if win and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_win_close, win, true)
+  end
+  if self.search_job then
+    pcall(self.search_job.kill, self.search_job, 9)
+    self.search_job = nil
+  end
+  self.search_id = self.search_id + 1
+  self.search_base_lines = nil
+  self.lines_idx_map = nil
 
   self.edit = {
     range = { start_row = nil, end_row = nil, start_col = nil, end_col = nil },
     texts = {},
     modified = false,
   }
-  self.exist = false
-  self.win, self.buf = nil, nil
   self.yank_list, self.cut_list = {}, {}
   self.last_cursor_row = 1
-  self.search_id = 0
   self.mode = "n"
   self.action = "normal"
-  self.cfg.height, self.cfg.width = nil, nil
-  self.cfg.row, self.cfg.col = nil, nil
+  if self.cfg then
+    if self.user_window_cfg then
+      self.cfg.height = self.user_window_cfg.height
+      self.cfg.width = self.user_window_cfg.width
+      self.cfg.row = self.user_window_cfg.row
+      self.cfg.col = self.user_window_cfg.col
+    else
+      self.cfg.height, self.cfg.width = nil, nil
+      self.cfg.row, self.cfg.col = nil, nil
+    end
+  end
 end
 
 function fsb:create_fs_buffer(dir)
@@ -333,6 +397,24 @@ function fsb:toggle(dir)
     return
   end
 
+  if dir == nil or dir == "" then
+    dir = vim.uv.cwd() .. "/"
+  end
+  dir = vim.fn.fnamemodify(dir, ":p")
+  dir = dir:gsub("/+$", "")
+  if dir == "" then
+    dir = "/"
+  end
+  local stat = vim.uv.fs_stat(dir)
+  if not stat or stat.type ~= "directory" then
+    log.error("Not a directory: " .. tostring(dir))
+    return
+  end
+  if not vim.uv.fs_access(dir, "RX") then
+    log.error("Cannot read directory: " .. tostring(dir))
+    return
+  end
+
   self:create_fs_buffer(dir)
   self:create_fs_window()
 
@@ -352,16 +434,16 @@ function fsb:update_root_dir_hightlight(path)
 end
 
 function fsb:scan(cwd)
-  self.max_name_width = 0
-  self.max_user_width = 0
-  self.max_date_width = 0
-  self.lines = {}
   local uv = vim.uv or vim.loop
-
   local handle = uv.fs_scandir(cwd)
   if not handle then
     return false
   end
+
+  self.max_name_width = 0
+  self.max_user_width = 0
+  self.max_date_width = 0
+  self.lines = {}
 
   while true do
     local name, _ = uv.fs_scandir_next(handle)
@@ -408,18 +490,25 @@ function fsb:merge_and_sort_search_res(search_words, lines, id)
 end
 
 function fsb:update_search_render()
+  if self.buf == nil or self.cwd == nil then
+    return
+  end
   -- clear buf text and extmarks
   vim.api.nvim_buf_set_lines(self.buf, 1, -1, false, {})
   local extmarks = vim.api.nvim_buf_get_extmarks(self.buf, ns_id, 0, -1, {})
   for _, mark in ipairs(extmarks) do
     vim.api.nvim_buf_del_extmark(self.buf, ns_id, mark[1])
   end
-  self:update_root_dir_hightlight(self.cwd:gsub(vim.env.HOME, "~"))
+  local display_path = self.cwd .. "/"
+  if vim.startswith(display_path, vim.env.HOME) then
+    display_path = "~" .. display_path:sub(#vim.env.HOME + 1)
+  end
+  self:update_root_dir_hightlight(display_path)
 
   vim.api.nvim_buf_set_extmark(self.buf, ns_id, 0, 0, {
     virt_lines = {
       {
-        { " " .. string.rep("─", self.cfg.width - 2) .. " ", "FsSparator" },
+        { " " .. string.rep("─", self.cfg.width - 2) .. " ", "FsSeparator" },
       },
     },
     virt_lines_above = false,
@@ -445,6 +534,22 @@ function fsb:update_buffer_render(root_dir, lines, keep_title)
   if self.buf == nil then
     return
   end
+  if root_dir then
+    if self:scan(root_dir) then
+      self.cwd = root_dir:gsub("/+$", "")
+      self.search_base_lines = nil
+    else
+      if self.cwd == nil then
+        return
+      end
+      log.error("Cannot read directory: " .. tostring(root_dir))
+      return
+    end
+  end
+  if self.cwd == nil then
+    return
+  end
+
   -- clear buf text and extmarks
   vim.api.nvim_buf_set_lines(self.buf, 1, -1, false, {})
   local extmarks = vim.api.nvim_buf_get_extmarks(self.buf, ns_id, 0, -1, {})
@@ -452,15 +557,9 @@ function fsb:update_buffer_render(root_dir, lines, keep_title)
     vim.api.nvim_buf_del_extmark(self.buf, ns_id, mark[1])
   end
 
-  if root_dir then
-    if self:scan(root_dir) then
-      self.cwd = root_dir:gsub("/+$", "")
-    end
-  end
-
   -- render current path
   --- @type string
-  local path = root_dir == self.cwd and self.cwd or self.cwd .. "/"
+  local path = self.cwd .. "/"
   if vim.startswith(path, vim.env.HOME) then
     path = "~" .. path:sub(#vim.env.HOME + 1)
   end
@@ -473,7 +572,7 @@ function fsb:update_buffer_render(root_dir, lines, keep_title)
   vim.api.nvim_buf_set_extmark(self.buf, ns_id, 0, 0, {
     virt_lines = {
       {
-        { " " .. string.rep("─", self.cfg.width - 2) .. " ", "FsSparator" },
+        { " " .. string.rep("─", self.cfg.width - 2) .. " ", "FsSeparator" },
       },
     },
     virt_lines_above = false,
@@ -556,11 +655,18 @@ function fsb:event_watch()
         end
         local text = vim.api.nvim_buf_get_lines(self.buf, 0, 1, true)[1]
 
-        local search_path = (text:gsub("~", vim.env.HOME))
+        local search_path = text
+        if vim.startswith(search_path, "~") then
+          search_path = vim.env.HOME .. search_path:sub(2)
+        end
         local stat = vim.uv.fs_stat(search_path)
         local stat_type = stat and stat.type or nil
         local is_dir_search = search_path:sub(-1) == "/"
         if is_dir_search and stat_type == "directory" then
+          if self.search_job then
+            pcall(self.search_job.kill, self.search_job, 9)
+            self.search_job = nil
+          end
           self.search_id = self.search_id + 1
           self:update_buffer_render(search_path)
         elseif #text >= #path then
@@ -571,13 +677,16 @@ function fsb:event_watch()
             self.cfg.search.cmd == "fd" or self.cfg.search.cmd == "fzf-fd"
           then
             if self.search_job then
-              self.search_job:kill(9)
+              pcall(self.search_job.kill, self.search_job, 9)
+              self.search_job = nil
             end
             self.search_id = self.search_id + 1
-            self.search_job = self:search_with_cmd(
-              search_words,
-              (path:gsub("~", vim.env.HOME))
-            )
+            self.search_base_lines = nil
+            local real_path = path
+            if vim.startswith(real_path, "~") then
+              real_path = vim.env.HOME .. real_path:sub(2)
+            end
+            self.search_job = self:search_with_cmd(search_words, real_path)
           end
         end
       elseif not vim.tbl_isempty(self.edit.texts) then
@@ -624,19 +733,12 @@ function fsb:event_watch()
     buffer = self.buf,
     callback = function()
       if self.mode == "c" then
+        self.search_base_lines = nil
+        self.lines_idx_map = nil
+        if self.buf and self.cwd then
+          self:update_buffer_render()
+        end
         self.mode = "n"
-        -- update root dir
-        --- @type string
-        local path = self.cwd .. "/"
-        if vim.startswith(path, vim.env.HOME) then
-          path = "~" .. path:sub(#vim.env.HOME + 1)
-        end
-        local text = vim.api.nvim_buf_get_lines(self.buf, 0, 1, true)[1]
-        if #text < #path then
-          vim.api.nvim_buf_set_text(0, 0, 0, 0, -1, { path })
-        end
-        self:update_root_dir_hightlight(path)
-
         return
       end
 
@@ -678,7 +780,9 @@ function fsb:event_watch()
     callback = function()
       self.last_cursor_row = vim.api.nvim_win_get_cursor(self.win)[1] - 1
       actions:remove_all(self.cut_list)
-      vim.bo[self.buf].modified = false
+      if vim.tbl_isempty(self.cut_list) then
+        vim.bo[self.buf].modified = false
+      end
     end,
   })
 
